@@ -10,6 +10,7 @@ from lib.classifier import Classifier
 from lib.config import config
 from lib.logger import Logger
 from lib.nfo import NFO
+from lib.jellyfin import Jellyfin
 from lib.radarr import Radarr
 from lib.sonarr import Sonarr
 from lib.threaded import Threaded
@@ -173,8 +174,12 @@ class Cleaner:
 
     def unmonitor(self):
         try:
-            movies = Trakt().watched_movies()
-            series = Trakt().watched_series()
+            jellyfin = Jellyfin()
+            if not config.jellyfin:
+                self.log.error("Jellyfin is not configured; cannot unmonitor.")
+                return
+            movies = jellyfin.watched_movies()
+            series = jellyfin.watched_series()
             self.log.debug(f"Unmonitoring {len(movies)} movies and {len(series)} series.")
             self.radarr.unmonitor(movies)
             self.sonarr.unmonitor(series)

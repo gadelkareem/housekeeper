@@ -151,6 +151,15 @@ class Config:
         return t
 
     @property
+    def jellyfin(self):
+        t = self.config.get("jellyfin", None)
+        if not t:
+            return None
+        if "url" not in t or "api_key" not in t:
+            raise ValueError("jellyfin url and api_key are required.")
+        return t
+
+    @property
     def trakt(self):
         t = self.config.get("trakt", None)
         if not t:
