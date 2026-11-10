@@ -11,6 +11,11 @@ trakt:
   client_secret: CLIENT_SECRET
   application_id: APPLICATION_ID
 
+jellyfin:
+  url: http://192.168.1.4:8096
+  api_key: API_KEY # Dashboard > API Keys
+  # users: [username] # optional, default: all users
+
 plex:
   watched_url: https://rss.plex.tv/id
 
