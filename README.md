@@ -2,7 +2,7 @@
 
 Housekeeper is a Python tool that keeps a NAS media library tidy and in sync with the apps that manage it. It sorts and renames downloads, cleans junk, removes duplicates and low-quality copies, and keeps **Radarr** and **Sonarr** in step with what you have already watched in **Jellyfin**.
 
-It is meant to run unattended on the NAS (for example from a scheduled `run.sh`), but every command also works from a Mac against a mounted share.
+It is meant to run unattended on the NAS (for example from a scheduled wrapper script), but every command also works from a Mac against a mounted share.
 
 ## What it manages
 
@@ -77,7 +77,7 @@ See `example.config.yaml` for every option, including the optional `trakt`, `ple
 
 ### Scheduling
 
-`run.sh` runs `sort` then `clean`, appending to `housekeeping.log`. Schedule it from the NAS task scheduler or cron.
+Write a small wrapper script that runs `sort` then `clean` and appends the output to a log file, then schedule it from the NAS task scheduler or cron. A `run.sh` in the repository root is git-ignored for this purpose, so it can hold your own paths.
 
 ## Requirements
 
