@@ -11,7 +11,13 @@ class Config:
         self.root_path = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         self.config = yaml.safe_load(open(os.path.join(self.root_path, "config.yaml")))
         env_config = self.config.get(ENV, {})
+        # torrent_client is merged key by key, so a profile can change only the
+        # url or path_map and keep the secret from the top level
+        tc = dict(self.config.get("torrent_client") or {})
+        tc.update(env_config.get("torrent_client") or {})
         self.config.update(env_config)
+        if tc:
+            self.config["torrent_client"] = tc
 
     @property
     def log_level(self):
@@ -105,14 +111,70 @@ class Config:
         return j
 
     @property
-    def pre_seeding_dir(self):
-        return (
-            self.config["pre_seeding_dir"] if "pre_seeding_dir" in self.config else None
-        )
-
-    @property
     def seeding_dir(self):
         return self.config["seeding_dir"] if "seeding_dir" in self.config else None
+
+    @property
+    def downloading_dir(self):
+        # Where the torrent client keeps unfinished downloads. Never scanned.
+        return self.config.get("downloading_dir", None)
+
+    @property
+    def torrent_client(self):
+        t = self.config.get("torrent_client", None)
+        if not t:
+            return None
+        t = dict(t)
+        # The secret can live outside config.yaml
+        env_secret = os.environ.get("HOUSEKEEPER_TORRENT_PASSWORD")
+        if env_secret:
+            t["password"] = env_secret
+        if not t.get("url") or not t.get("password"):
+            raise ValueError(
+                "torrent_client url and password (or HOUSEKEEPER_TORRENT_PASSWORD) are required."
+            )
+        if t.get("unknown_items", "skip") not in ("skip", "allow"):
+            raise ValueError("torrent_client unknown_items must be 'skip' or 'allow'.")
+        return t
+
+    def validate_paths(self):
+        """
+        Stop early if a configured directory is missing. Nothing is created here:
+        a typo in config.yaml must fail loudly instead of making a new folder.
+        """
+        missing = []
+        dirs = list(self.config.get("unsorted_media_dirs") or [])
+        dirs += list((self.config.get("media_dirs") or {}).values())
+        for key in [
+            "seeding_dir",
+            # downloading_dir is not checked: it is never read, and the torrent
+            # client creates it on the first download
+            "deleted_media_dir",
+        ]:
+            if self.config.get(key):
+                dirs.append(self.config[key])
+        for d in dirs:
+            if not os.path.isdir(d):
+                missing.append(d)
+        if missing:
+            raise ValueError(
+                "Configured directories do not exist (check config.yaml for typos): "
+                + ", ".join(sorted(set(missing)))
+            )
+
+        # The unfinished-downloads folder must never be a source for sort or clean
+        dl = self.downloading_dir
+        if dl:
+            dl = os.path.realpath(dl)
+            sources = list(self.config.get("unsorted_media_dirs") or []) + list(
+                (self.config.get("media_dirs") or {}).values()
+            )
+            for s in sources:
+                s = os.path.realpath(s)
+                if s == dl or s.startswith(dl + "/") or dl.startswith(s + "/"):
+                    raise ValueError(
+                        f"downloading_dir {dl} overlaps with media/unsorted dir {s}."
+                    )
 
     @property
     def tmdb_api_key(self):
@@ -142,30 +204,12 @@ class Config:
         self.config["dry_run"] = value
 
     @property
-    def plex(self):
-        t = self.config.get("plex", None)
-        if not t:
-            return None
-        if "watched_url" not in t:
-            raise ValueError("plex watched_url is required.")
-        return t
-
-    @property
     def jellyfin(self):
         t = self.config.get("jellyfin", None)
         if not t:
             return None
         if "url" not in t or "api_key" not in t:
             raise ValueError("jellyfin url and api_key are required.")
-        return t
-
-    @property
-    def trakt(self):
-        t = self.config.get("trakt", None)
-        if not t:
-            return None
-        if "client_id" not in t or "client_secret" not in t:
-            raise ValueError("trakt client_id and client_secret are required.")
         return t
 
     @property
@@ -185,27 +229,5 @@ class Config:
         if "url" not in t or "api_key" not in t:
             raise ValueError("sonarr url and api_key are required.")
         return t
-
-    @property
-    def imdb(self):
-        t = self.config.get("imdb", None)
-        if not t:
-            return None
-        if "username" not in t or "password" not in t:
-            raise ValueError("imdb username and password are required.")
-        return t
-
-    @property
-    def watched_movies_media_dir(self):
-        if "watched_movies_media_dir" not in self.config:
-            raise ValueError("watched_movies_media_dir is not set in config.")
-        return self.config["watched_movies_media_dir"]
-
-    @property
-    def watched_series_media_dir(self):
-        if "watched_series_media_dir" not in self.config:
-            raise ValueError("watched_series_media_dir is not set in config.")
-        return self.config["watched_series_media_dir"]
-
 
 config = Config()

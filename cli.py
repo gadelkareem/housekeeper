@@ -3,15 +3,13 @@
 Housekeeping script for media libraries
 
 Usage:
-    ./cli.py scan
+    ./cli.py [--debug] [--dry-run] sort|clean|repair-seeding|fix-audio
 """
 import click
-from trakt import Trakt
 from filelock import Timeout
 
 from cleaner import Cleaner
 from lib.config import config
-from lib.trakt_client import TraktClient
 from lib.utils import Utils
 from lib.audio_manager import AudioManager
 from sorter import Sorter
@@ -28,7 +26,26 @@ def cli(ctx, debug=False, dry_run=False):
     if dry_run:
         click.echo("Dry run is enabled")
         config.dry_run = True
+    # Stop before touching anything if a configured folder is missing (typos)
+    try:
+        config.validate_paths()
+    except ValueError as e:
+        raise click.ClickException(str(e))
     ctx.call_on_close(_on_close)
+
+
+def _dry_run_option(f):
+    # Same as the global --dry-run, also accepted after the command name
+    def enable(ctx, param, value):
+        if value:
+            click.echo("Dry run is enabled")
+            config.dry_run = True
+        return value
+
+    return click.option(
+        "--dry-run", "dry_run_cmd", is_flag=True, default=False,
+        expose_value=False, callback=enable, help="Log changes without making them.",
+    )(f)
 
 
 def _on_close():
@@ -37,20 +54,22 @@ def _on_close():
 
 
 @cli.command()
+@_dry_run_option
 def sort():
     """Sort media files."""
     Sorter(config.unsorted_media_dirs).sort()
 
 
 @cli.command()
+@_dry_run_option
 def clean():
     """Delete empty media directories and low quality media files."""
     cleaner = Cleaner(config.media_dirs.values())
-    cleaner.move_pre_seeded()
+    for d in cleaner.skipped_dirs:
+        click.echo(f"Not cleaning torrent folder (left to the torrent client): {d}")
     cleaner.flatten_media_dirs()
     cleaner.clean()
     cleaner = Cleaner(config.final_media_dirs)
-    # cleaner.move_watched()
     cleaner.unmonitor()
     cleaner.move_trailers()
     # run only between 8am and 10am
@@ -62,19 +81,14 @@ def clean():
     cleaner.clean()
 
 
-@cli.command()
-def move():
-    """Move watched media files."""
-    cleaner = Cleaner(config.final_media_dirs)
-    # cleaner.move_watched()
+@cli.command("repair-seeding")
+@_dry_run_option
+@click.option("--apply", is_flag=True, default=False, help="Make the changes (default: only list them).")
+def repair_seeding(apply):
+    """Put torrent files moved into the library back into the seeding folder."""
+    from lib.repair import SeedingRepair
+    SeedingRepair(apply=apply).run()
 
-
-@cli.command()
-def test():
-    """Test new functionality."""
-    cleaner = Cleaner(config.final_media_dirs)
-    cleaner.unmonitor()
-    
 
 @cli.command()
 def fix_audio():
@@ -85,9 +99,8 @@ def fix_audio():
 
 cli.add_command(sort)
 cli.add_command(clean)
-cli.add_command(move)
-cli.add_command(test)
 cli.add_command(fix_audio)
+cli.add_command(repair_seeding)
 
 if __name__ == "__main__":
     try:

@@ -7,7 +7,6 @@ from urllib.error import HTTPError
 
 import PTN
 import tmdbsimple as tmdb
-from imdb import Cinemagoer
 
 from .cache import cache
 from .config import config
@@ -53,7 +52,6 @@ class Classifier:
             self.parent_dir = None
         self.log.debug(f"Parent dir: {self.parent_dir}")
         self.new_filename = file_path
-        self.cinemagoer = Cinemagoer()
         self.tmdb_lib = tmdb
         self.tmdb_lib.API_KEY = config.tmdb_api_key
 
@@ -233,7 +231,19 @@ class Classifier:
 
         return self
 
-    def classify_move(self):
+    def classify_move(self, link=False):
+        """
+        Put the file in the library. With link=True (files in the seeding folder)
+        hardlink instead of move, so the torrent keeps seeding the original.
+        """
+        def place(src, dst):
+            if not link:
+                return Utils.move(src, dst)
+            if Utils.link(src, dst):
+                # Remember the seeding file so it is never linked again
+                st = os.stat(src)
+                cache.set(f"linked:{st.st_dev}:{st.st_ino}", dst)
+
         try:
             self.classify()
 
@@ -252,7 +262,7 @@ class Classifier:
             if self.info["new_path"] in moved:
                 return
             moved.append(self.info["new_path"])
-            Utils.move(self.filepath, self.info["new_path"])
+            place(self.filepath, self.info["new_path"])
             filename_no_ext = os.path.splitext(self.filename)[0]
             parent_dir = os.path.dirname(self.filepath)
             # copy related files to that movie
@@ -269,8 +279,8 @@ class Classifier:
                     if _hash in hashes:
                         continue
                     hashes.append(_hash)
-                    self.log.info(f"Moving related file: {_from} -> {_to}")
-                    Utils.move(_from, _to)
+                    self.log.info(f"{'Linking' if link else 'Moving'} related file: {_from} -> {_to}")
+                    place(_from, _to)
 
         except Exception as e:
             self.log.error(f"Error sorting {self.info}: {e}")
@@ -329,7 +339,6 @@ class Classifier:
             return media
 
         self.log.info(f"Searching for media: {info['old_path']}")
-        # media = self.imdb(title)
         # if not media:
         media = self.tmdb(title)
 
@@ -383,35 +392,6 @@ class Classifier:
                 return self.tmdb(title, retry + 1)
         except Exception as e:
             self.log.debug("Error: " + repr(e))
-        return None
-
-    def imdb(self, title, retry=0):
-        info = cache.get(f"imdb:{title}")
-        if info:
-            return info
-        try:
-            self.log.debug(f"Searching IMDB for {title}")
-            results = self.cinemagoer.search_movie(title, 1)
-            if len(results) > 0:
-                media = self.cinemagoer.get_movie(results[0].movieID)
-                self.log.debug(f"Found IMDB media: {media.__dict__}")
-                info = {
-                    "title": media.get("title", title),
-                    "year": media.get("year", None),
-                    "kind": "movie" if media.get("kind", None) == "movie" else "series",
-                    "genres": media.get("genres", None),
-                    "languages": media.get("languages", None),
-                    "imdb_id": media.get("imdbID", media.get("tmdbId", None)),
-                }
-                cache.set(f"imdb:{title}", info)
-                return info
-        except HTTPError as e:
-            if e.code in [429, 503, 403, 405] and retry < MAX_RETRIES:
-                self.log.info(f"Rate limit exceeded. Retrying in {retry} seconds...")
-                time.sleep(retry)
-                return self.tmdb(title, retry + 1)
-        except Exception as e:
-            self.log.error("Error: " + repr(e))
         return None
 
     def nfo(self):

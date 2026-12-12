@@ -6,33 +6,35 @@ dry_run: false
 hd_media_file_size: 300000000 # 300 MB
 min_dir_size: 100000000 # 100 MB
 min_file_size: 50000000 # 50 MB
-trakt:
-  client_id: CLIENT_ID
-  client_secret: CLIENT_SECRET
-  application_id: APPLICATION_ID
-
 jellyfin:
-  url: http://192.168.1.4:8096
+  url: http://JELLYFIN_HOST:8096
   api_key: API_KEY # Dashboard > API Keys
   # users: [username] # optional, default: all users
 
-plex:
-  watched_url: https://rss.plex.tv/id
-
 radarr:
   api_key: API_KEY
-  url: http://192.168.1.2:7878/
+  url: http://RADARR_HOST:7878/
 
 sonarr:
   api_key: API_KEY
-  url: http://192.168.1.3:8989/
+  url: http://SONARR_HOST:8989/
+
+# Torrent client with a qBittorrent-compatible API (qBittorrent, Hydranos, ...).
+# Used to skip downloads that are not 100 % finished. If it cannot be reached,
+# the seeding folder is skipped for that run (fail closed).
+torrent_client:
+  url: http://TORRENT_HOST:8080
+  username: USERNAME # with Hydranos any name works when password is the API key
+  password: "" # or set HOUSEKEEPER_TORRENT_PASSWORD in the environment
+  unknown_items: skip # files in seeding that belong to no torrent: skip | allow
+  # path_map: # only when this machine sees the download folder under another path
+  #   - remote: /path/on/torrent/host/
+  #     local: /path/on/this/machine/
 
 mac:
-  watched_movies_media_dir: /path/to/watched
-  watched_series_media_dir: /path/to/watched_series
   deleted_media_dir: /path/to/deleted_media
-  pre_seeding_dir: /path/to/pre_seeding # Downloaded media on another machine
-  seeding_dir: /path/to/seeding
+  seeding_dir: /path/to/seeding # finished torrents: files are hardlinked into the library, never moved
+  downloading_dir: /path/to/downloading # unfinished torrents: never read
   unsorted_media_dirs:
     - /path/to/unsorted
     - /path/to/seeding
@@ -51,11 +53,9 @@ mac:
 
 nas:
   fix_nas_permissions: true
-  watched_movies_media_dir: /path/to/watched
-  watched_series_media_dir: /path/to/watched_series
   deleted_media_dir: /path/to/deleted_media
-  pre_seeding_dir: /path/to/pre_seeding # Downloaded media on another machine
-  seeding_dir: /path/to/seeding
+  seeding_dir: /path/to/seeding # finished torrents: files are hardlinked into the library, never moved
+  downloading_dir: /path/to/downloading # unfinished torrents: never read
   unsorted_media_dirs:
     - /path/to/unsorted
     - /path/to/seeding

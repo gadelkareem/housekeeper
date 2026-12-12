@@ -4,14 +4,12 @@ babel==2.16.0
 Brotli
 certifi
 charset-normalizer==3.4.0
-cinemagoer==2023.5.1
 click==8.1.7
 diskcache==5.6.3
 docutils==0.21.2
 filelock==3.18.0
 idna==3.10
 imagesize==1.4.1
-IMDbPY==2022.7.9
 Jinja2==3.1.4
 lxml==5.3.0
 MarkupSafe==3.0.2
@@ -40,7 +38,6 @@ sphinxcontrib-qthelp==2.0.0
 sphinxcontrib-serializinghtml==2.0.0
 SQLAlchemy==2.0.36
 tmdbsimple==2.9.1
-trakt.py==4.4.0
 types-python-dateutil==2.9.0.20241003
 types-requests==2.32.0.20241016
 typing_extensions==4.12.2

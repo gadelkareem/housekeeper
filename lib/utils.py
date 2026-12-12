@@ -1,28 +1,36 @@
 #!/usr/bin/env python3
 import logging
-import fcntl
 import glob
 import math
 import os
 import re
-import errno
 import subprocess
 from datetime import datetime
 
 from .logger import Logger
 
-import PTN
 import shutil
 import yaml
-import xml.etree.ElementTree as ET
 from .config import config
 from pathvalidate import sanitize_filepath
-from pathlib import Path
-from filelock import FileLock, Timeout
+from filelock import FileLock
+
+# NAS / OS housekeeping entries that must never be sorted, cleaned or flattened.
+# Matched case-insensitively against every path component.
+SYSTEM_DIRS = {"@eadir", "#recycle", "@recycle", "@tmp"}
+SYSTEM_FILES = {".ds_store", "thumbs.db"}
+
 
 class Utils:
     _log = None
-    _lockfile = None
+
+    @staticmethod
+    def is_system_path(path):
+        """True if any part of the path is a NAS/OS system folder or file."""
+        parts = [p.lower() for p in str(path).replace("\\", "/").split("/") if p]
+        if not parts:
+            return False
+        return parts[-1] in SYSTEM_FILES or any(p in SYSTEM_DIRS for p in parts)
 
     @classmethod
     def get_logger(cls):
@@ -33,31 +41,6 @@ class Utils:
     @staticmethod
     def get_current_hour():
         return int(datetime.now().strftime('%H'))
-
-    @classmethod
-    def lock_app(cls):
-        """Acquire application lock and set up signal handlers for cleanup"""
-        lock_file_path = f'/tmp/housekeeper.lock'
-        cls._lockfile = open(lock_file_path, 'w')
-
-        # Set up signal handlers to ensure cleanup on termination
-        import signal
-        for sig in [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]:
-            signal.signal(sig, cls._signal_handler)
-
-        try:
-            # Try to grab an exclusive lock on the file, raise error otherwise
-            fcntl.lockf(cls._lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-        except OSError as e:
-            # if e.errno == errno.EACCES or e.errno == errno.EAGAIN:
-            #     return False
-            cls.get_logger().error("Another instance of the app is running. Exiting.")
-            exit()
-
-        else:
-            cls.get_logger().info(f"Lock acquired {lock_file_path}")
-            return True
 
     @staticmethod
     def debug(obj, pretty=True, stop_app=True):
@@ -71,8 +54,13 @@ class Utils:
     # fix permissions on nas
     @staticmethod
     def fix_permissions(file_path):
-        file_path = file_path.replace("'", "\\'")
-        return subprocess.run(["synoacltool", "-enforce-inherit", file_path])
+        # sudo's PATH often lacks /usr/syno/bin; a missing tool must never
+        # look like a failed move or link, so it only logs a warning
+        tool = shutil.which("synoacltool") or "/usr/syno/bin/synoacltool"
+        if not os.path.exists(tool):
+            Utils.get_logger().warning(f"synoacltool not found, permissions not fixed: {file_path}")
+            return None
+        return subprocess.run([tool, "-enforce-inherit", file_path])
 
     @classmethod
     def move(cls, src, dst):
@@ -82,7 +70,9 @@ class Utils:
         if not src or not dst:
             raise ValueError(f"Error: Invalid move: {src} to {dst}")
 
-        if '@eadir' in str.lower(src) or '@eadir' in str.lower(dst):
+        # A system path is never a source. #recycle is allowed as a destination
+        # because deleted_media_dir may point there on purpose.
+        if cls.is_system_path(src) or '@eadir' in str.lower(dst):
             cls.get_logger().warning(f"Skipping move for system files: {src} to {dst}")
             return
 
@@ -183,16 +173,13 @@ class Utils:
     @classmethod
     def extras_dir(cls, media_path):
         e = os.path.join(media_path, "extras")
-        if not os.path.exists(e):
-            os.makedirs(e)
+        cls.make_dirs(e)  # dry-run aware
         return e
 
     @classmethod
     def trailers_dir(cls, file_path):
         e = os.path.join(file_path, "trailers")
-        if not os.path.exists(e):
-            cls.get_logger().debug(f"Creating trailers directory: {e}")
-            os.makedirs(e)
+        cls.make_dirs(e)  # dry-run aware
         return e
 
     @staticmethod
@@ -230,12 +217,58 @@ class Utils:
         s = round(size_bytes / p, 2)
         return "%s %s" % (s, size_name[i])
 
-    @staticmethod
-    def listdir(d):
+    @classmethod
+    def listdir(cls, d):
         for f in os.scandir(d):
-            if not os.path.exists(f.path):
+            if not os.path.exists(f.path) or cls.is_system_path(f.path):
                 continue
             yield f.name
+
+    @classmethod
+    def walk_files(cls, d):
+        """Recursive listing like glob('**') that never enters system folders."""
+        yield d
+        for root, dirs, files in os.walk(d):
+            dirs[:] = sorted(x for x in dirs if not cls.is_system_path(os.path.join(root, x)))
+            for x in dirs:
+                yield os.path.join(root, x)
+            for x in sorted(files):
+                p = os.path.join(root, x)
+                if not cls.is_system_path(p):
+                    yield p
+
+    @classmethod
+    def link(cls, src, dst):
+        """
+        Hardlink a file into the library so the torrent keeps seeding the original.
+        Never copies or moves: if a hardlink is impossible the file is left alone.
+        Returns True when dst ends up being the same file as src.
+        """
+        if not src or not dst:
+            raise ValueError(f"Error: Invalid link: {src} to {dst}")
+        if cls.is_system_path(src) or not os.path.isfile(src):
+            cls.get_logger().debug(f"Skipping link (not a regular file): {src}")
+            return False
+        if os.path.exists(dst):
+            if os.path.samefile(src, dst):
+                cls.get_logger().debug(f"Already linked: {dst}")
+                return True
+            dst = cls.new_unique_file(os.path.dirname(dst), dst)
+        cls.get_logger().debug(f"Linking {src} to {dst}")
+        if config.dry_run:
+            cls.get_logger().info(f"Dry run: Would link {src} to {dst}")
+            return False
+        cls.make_dirs(os.path.dirname(dst))
+        try:
+            os.link(src, dst)
+        except OSError as e:
+            # EXDEV (other volume) or EPERM: leave the file seeding, do not copy
+            cls.get_logger().error(f"Cannot hardlink {src} to {dst}: {e!r}")
+            return False
+        cls.get_logger().info(f"Linked {src} to {dst}")
+        if config.fix_nas_permissions:
+            cls.fix_permissions(dst)
+        return True
 
     @classmethod
     def merge_directory(cls, src_path, dst_path):

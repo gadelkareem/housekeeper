@@ -1,11 +1,7 @@
-import glob
 import logging
 import os
-import traceback
-from datetime import datetime
 import re
 
-from lib.cache import cache
 from lib.classifier import Classifier
 from lib.config import config
 from lib.logger import Logger
@@ -14,19 +10,32 @@ from lib.jellyfin import Jellyfin
 from lib.radarr import Radarr
 from lib.sonarr import Sonarr
 from lib.threaded import Threaded
-from lib.trakt_client import TraktClient as Trakt
 from lib.utils import Utils
+
+
+def is_torrent_dir(d):
+    """True for the seeding and unfinished-download folders (and anything inside)."""
+    d = os.path.realpath(d)
+    for t in (config.seeding_dir, config.downloading_dir):
+        if t:
+            t = os.path.realpath(t).rstrip("/")
+            if d == t or d.startswith(t + "/"):
+                return True
+    return False
 
 
 class Cleaner:
     def __init__(self, dirs):
-        self.dirs = dirs
+        # Torrent folders are left to the torrent client: moving, flattening or
+        # deleting anything there breaks seeding or half-finished downloads.
+        dirs = list(dirs)
+        self.skipped_dirs = [d for d in dirs if is_torrent_dir(d)]
+        self.dirs = [d for d in dirs if not is_torrent_dir(d)]
         self.log = Logger(__name__)
         self.empty_dirs = []
         self.small_files = []
         self.threaded = Threaded(5)
         self.media = {}
-        self.watched_cache = {}
         self.radarr = Radarr()
         self.sonarr = Sonarr()
 
@@ -35,7 +44,7 @@ class Cleaner:
             return
         self.log.info(f"Fixing jellyfin nfo files in {len(self.dirs)} directories...")
         for media_dir in self.dirs:
-            for file in glob.iglob(glob.escape(media_dir) + "/**", recursive=True):
+            for file in Utils.walk_files(media_dir):
                 if file.endswith(".nfo"):
                     n = NFO(file)
                     n.fix_jellyfin_nfo()
@@ -44,7 +53,7 @@ class Cleaner:
     def move_trailers(self):
         self.log.info(f"Moving trailers from {len(self.dirs)} directories...")
         for media_dir in self.dirs:
-            for file in glob.iglob(glob.escape(media_dir) + "/**", recursive=True):
+            for file in Utils.walk_files(media_dir):
                 filename = os.path.basename(file)
                 if (
                     "trailer" in str.lower(filename)
@@ -77,9 +86,7 @@ class Cleaner:
                 ):
                     self.log.debug(f"Ignoring: {media_path}")
                     continue
-                for filename in glob.iglob(
-                    glob.escape(media_path) + "/**", recursive=True
-                ):
+                for filename in Utils.walk_files(media_path):
                     p = os.path.join(media_path, filename)
                     if (
                         self.is_ignore_file(p, False)
@@ -142,31 +149,6 @@ class Cleaner:
                 self.threaded.run(Utils.delete, r["old_path"])
         return
 
-    def move_pre_seeded(self):
-        if not config.pre_seeding_dir and config.seeding_dir:
-            self.log.info("Pre-seeding is not set.")
-            return
-        if os.path.exists(os.path.join(config.pre_seeding_dir, ".transferring")):
-            self.log.info("Pre-seeding is in progress.")
-            return
-
-        for f in Utils.listdir(config.pre_seeding_dir):
-            file_path = os.path.join(config.pre_seeding_dir, f)
-            if os.path.isfile(file_path):
-                self.threaded.run(
-                    Utils.move, file_path, os.path.join(config.seeding_dir, f)
-                )
-            else:
-                is_synced = True
-                for f1 in Utils.listdir(file_path):
-                    if f1.startswith("."):
-                        is_synced = False
-                        break
-                if is_synced:
-                    self.threaded.run(
-                        Utils.move, file_path, os.path.join(config.seeding_dir, f)
-                    )
-
     def flatten_media_dirs(self):
         self.log.info(f"Flattening {len(self.dirs)} directories...")
         for media_dir in self.dirs:
@@ -185,181 +167,6 @@ class Cleaner:
             self.sonarr.unmonitor(series)
         except Exception as e:
             self.log.error(f"Failed to unmonitor movies or series: {e}")
-
-    def move_watched(self):
-        if not config.watched_movies_media_dir:
-            self.log.error(f"Watched media directories or trakt config not set.")
-            return
-        self.watched_cache = self.list_watched()
-        if not self.watched_cache:
-            self.log.info(f"No watched media found.")
-            return
-        last_updated = self.watched_cache.get("last_updated")
-
-        self.log.info(
-            f"Watched cache has {len(self.watched_cache['files']['movies'])} movies and "
-            f"{len(self.watched_cache['files']['series'])} series last updated: {last_updated}"
-        )
-        # date_last_updated = (
-        #     datetime.strptime(last_updated, "%Y-%m-%d %H:%M:%S")
-        #     if last_updated
-        #     else None
-        # )
-        # if date_last_updated and (datetime.now() - date_last_updated).days < 7:
-        #     return
-        watched_cache = {
-            "movies": [],
-            "series": [],
-        }
-        for media_type, files in self.watched_cache["files"].items():
-            for f in files:
-                seen_at = (
-                    datetime.strptime(f["seen_at"], "%Y-%m-%d %H:%M:%S")
-                    if f.get("seen_at")
-                    else None
-                )
-                if seen_at and (datetime.now() - seen_at).days < 7:
-                    self.log.debug(f"Skipping recently watched: {f['src']}")
-                    watched_cache[media_type].append(f)
-                    continue
-                if not os.path.exists(f["src"]):
-                    self.log.debug(f"Source file does not exist: {f['src']}")
-                    continue
-                Utils.move(f["src"], f["dst"])
-
-        self.watched_cache["files"] = watched_cache
-        cache.set("watched_v2", self.watched_cache)
-
-    def list_watched(self):
-        cache_key = "watched_v2"
-        self.watched_cache = cache.get(cache_key, {})
-        if not self.watched_cache:
-            self.watched_cache = {
-                "files": {"movies": [], "series": []},
-                "last_updated": None,
-            }
-        if not config.watched_movies_media_dir:
-            self.log.error(f"Watched media directories or trakt config not set.")
-            return
-        self.log.info(f"Listing watched media.")
-        watched = {
-            "movies": Trakt().watched_movies(),
-            "series": Trakt().watched_series(), #@TODO: fix this
-        }
-        if not watched["movies"] and not watched["series"]:
-            self.log.info(f"No watched media found.")
-            return False
-        self.log.debug(f"Adding watched media on trakt.")
-        try:
-            watched_index = {"movies": [], "series": []}
-            # move watched media to watched folder
-            for k, v in watched.items():
-                media_type = k
-                self.log.debug(f"Checking {len(v)} {media_type}")
-                for _id, media in v.items():
-
-                    if "series" == media_type:
-                        info = []
-                        episode = None
-                        for episode in media:
-                            # info.append(
-                            #     [episode.season.pk, episode.to_dict()["number"]]
-                            # )
-                            info.append(episode.to_dict())
-                        if not episode:
-                            self.log.debug(f"Could not find episode for {media}")
-                            continue
-                        media = episode.show
-                    else:
-                        # info = [media.to_dict().get("tmdbId")]
-                        info = [media.to_dict()]
-
-                    title = f"{media.title} ({media.year})"
-                    title1 = media.title
-                    watched_index[media_type].extend(
-                        [
-                            title,
-                            title1,
-                            Utils.clean_path(title),
-                            Utils.clean_path(title1),
-                        ]
-                    )
-                    final_path = (
-                        self.find_media(title, media_type)
-                        or self.find_media(title1, media_type)
-                        or self.find_media(Utils.clean_path(title), media_type)
-                        or self.find_media(Utils.clean_path(title1), media_type)
-                    )
-                    if not final_path:
-                        self.log.debug(
-                            f"Could not find watched media folder: {title}: {final_path} "
-                        )
-                        continue
-                    watched_dir = (
-                        config.watched_series_media_dir
-                        if "series" == media_type
-                        else config.watched_movies_media_dir
-                    )
-                    # Utils.move(final_path, os.path.join(watched_dir, Utils.clean_path(title)))
-
-                    seen_at = media.last_watched_at or datetime.now()
-
-                    self.watched_cache["files"][media_type].append(
-                        {
-                            "src": final_path,
-                            "dst": os.path.join(watched_dir, Utils.clean_path(title)),
-                            "seen_at": seen_at.strftime("%Y-%m-%d %H:%M:%S"),
-                            "id": _id,
-                            # "info": info,
-                            # "title": title,
-                            # "year": media.year,
-                        }
-                    )
-            self.log.debug(
-                f"Found {len(self.watched_cache['files']['movies'])} watched movies and {len(self.watched_cache['files']['series'])} series."
-            )
-            # move back the ones that are not in watched
-            self.log.debug(f"Moving unwatched media.")
-            for filename in Utils.listdir(config.watched_movies_media_dir):
-                self.move_unwatched(
-                    filename, watched_index["movies"], config.watched_movies_media_dir
-                )
-            for filename in Utils.listdir(config.watched_series_media_dir):
-                self.move_unwatched(
-                    filename, watched_index["series"], config.watched_series_media_dir
-                )
-            self.watched_cache["last_updated"] = datetime.now().strftime(
-                "%Y-%m-%d %H:%M:%S"
-            )
-            cache.set(cache_key, self.watched_cache, expire=60 * 60 * 24)
-            return self.watched_cache
-
-        except Exception as e:
-            self.log.error(f"Error moving watched: {e}")
-            traceback.print_exception(type(e), e, e.__traceback__)
-            return False
-
-    def move_unwatched(self, filename, watched_index, dirpath):
-        file_path = os.path.join(dirpath, filename)
-        if filename not in watched_index:
-            Utils.move(file_path, os.path.join(config.media_dirs["unsorted"], filename))
-
-    def find_media(self, title, media_type):
-        _final_path = False
-        if len(title) < 3:
-            self.log.debug(f"Title too short: {title}")
-            return False
-        for dir in config.final_media_dirs:
-            _final_path = os.path.join(dir, title)
-            if "series" == media_type and "/series/" not in _final_path:
-                continue
-            elif "movies" == media_type and "/series/" in _final_path:
-                continue
-            if os.path.exists(_final_path):
-                self.log.debug(f"Found media folder for {title}: {_final_path}")
-                return _final_path
-        # self.log.debug(f"Could not find media folder for {title}: {_final_path}")
-        return False
 
     def clean(self):
         self.log.info(f"Cleaning {len(self.dirs)} directories...")
@@ -476,7 +283,7 @@ class Cleaner:
             if not os.path.isdir(rootdir_path) or rootdir_path == media_dir:
                 continue
 
-            for file in glob.iglob(glob.escape(rootdir_path) + "/**", recursive=True):
+            for file in Utils.walk_files(rootdir_path):
                 if self.is_ignore_flattening(file) or "/season" in str.lower(file):
                     continue
 

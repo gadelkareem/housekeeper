@@ -7,9 +7,7 @@ Scans video files and ensures English is the default audio track when available.
 import os
 import subprocess
 import json
-import glob
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 from .logger import Logger
 from .config import config
@@ -40,7 +38,7 @@ class AudioManager:
                 continue
                 
             self.log.debug(f"Scanning directory: {media_dir}")
-            for file_path in glob.iglob(glob.escape(media_dir) + "/**", recursive=True):
+            for file_path in Utils.walk_files(media_dir):
                 if self._should_process_file(file_path):
                     video_files.append(file_path)
         
