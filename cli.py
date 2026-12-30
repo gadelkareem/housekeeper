@@ -5,13 +5,15 @@ Housekeeping script for media libraries
 Usage:
     ./cli.py [--debug] [--dry-run] sort|clean|repair-seeding|fix-audio
 """
+import os
+
 import click
 from filelock import Timeout
 
 from cleaner import Cleaner
 from lib.config import config
 from lib.utils import Utils
-from lib.audio_manager import AudioManager
+from lib.audio_manager import AudioManager, start_in_background
 from sorter import Sorter
 
 @click.group()
@@ -79,6 +81,8 @@ def clean():
     cleaner.fix_jellyfin_nfo()
     
     cleaner.clean()
+    # Slow, so it runs on its own; skips files it has already checked
+    start_in_background()
 
 
 @cli.command("repair-seeding")
@@ -90,10 +94,18 @@ def repair_seeding(apply):
     SeedingRepair(apply=apply).run()
 
 
-@cli.command()
-def fix_audio():
-    """Fix audio tracks to set English as default when available."""
-    audio_manager = AudioManager(config.final_media_dirs)
+@cli.command("fix-audio")
+@_dry_run_option
+@click.option("--recheck", is_flag=True, default=False, help="Check files again even if they were checked before.")
+@click.argument("paths", nargs=-1, type=click.Path(exists=True, resolve_path=True))
+def fix_audio(paths, recheck):
+    """Make English the default audio track. PATHS: only these library folders or files."""
+    # Never outside the library: the seeding folder must not be edited
+    library = [os.path.realpath(d) for d in config.final_media_dirs]
+    for p in paths:
+        if not any(p == d or p.startswith(d + os.sep) for d in library):
+            raise click.ClickException(f"Not in a library folder: {p}")
+    audio_manager = AudioManager(list(paths) or config.final_media_dirs, recheck=recheck)
     audio_manager.scan_and_fix_audio_tracks()
 
 
@@ -104,9 +116,12 @@ cli.add_command(repair_seeding)
 
 if __name__ == "__main__":
     try:
-        # Use the file lock library to handle locking
-        with Utils.get_app_lock():
+        if os.environ.get("HOUSEKEEPER_BACKGROUND"):
+            # The audio fix has its own lock and runs for hours: it must not block sort and clean
             cli()
+        else:
+            with Utils.get_app_lock():
+                cli()
     except Timeout:
         click.echo("Error: Another instance is already running.")
         exit(1)

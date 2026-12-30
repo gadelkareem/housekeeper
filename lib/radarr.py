@@ -33,6 +33,8 @@ class Radarr(object):
         by_title = {
             (m["title"].lower(), m.get("year")): m for m in movies if m.get("title")
         }
+        # Activity-log entries carry no year: match on the title alone
+        by_name = {m["title"].lower(): m for m in movies if m.get("title")}
         self.log.info(
             f"Radarr: {len(movies)} monitored movies, {len(watched)} played in Jellyfin"
         )
@@ -43,6 +45,7 @@ class Radarr(object):
                 (w.get("tmdb") and by_tmdb.get(w["tmdb"]))
                 or (w.get("imdb") and by_imdb.get(w["imdb"]))
                 or by_title.get(((w.get("title") or "").lower(), w.get("year")))
+                or (not w.get("year") and by_name.get((w.get("title") or "").lower()))
             )
             if m:
                 matched[m["id"]] = m

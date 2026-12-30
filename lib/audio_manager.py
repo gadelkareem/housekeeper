@@ -1,320 +1,400 @@
 #!/usr/bin/env python3
 """
-Audio Track Manager for managing default audio tracks in video files.
-Scans video files and ensures English is the default audio track when available.
-"""
+Makes English the default audio track of library videos, when there is one.
 
-import os
-import subprocess
+Only the "default" flag changes, audio and video are never re-encoded:
+- MKV: mkvpropedit edits the header in place (seconds);
+- MP4/M4V/MOV: ffmpeg writes a copy, which is checked before it replaces the file;
+- other formats cannot store the flag and are left alone.
+
+A file shared with the seeding folder (hardlink) is skipped: any edit would break
+the torrent. It is fixed on a later run, once the torrent and its copy are gone.
+"""
+import glob
 import json
+import os
+import re
+import shutil
+import subprocess
+import sys
 from typing import Dict, List, Optional
 
-from .logger import Logger
+from filelock import FileLock, Timeout
+
+from .audio_state import AudioState
 from .config import config
-from .utils import Utils
+from .logger import Logger
 from .threaded import Threaded
+from .utils import Utils
+
+MKV_EXT = (".mkv",)
+MP4_EXT = (".mp4", ".m4v", ".mov")
+ENGLISH_CODES = ("eng", "en", "english")
+# Whole words only: "Bengali" also contains "eng"
+ENGLISH_TITLE = re.compile(r"\b(english|eng)\b", re.IGNORECASE)
+# Tracks nobody wants as the default
+EXTRA_TITLE = re.compile(r"comment|descripti|described|isolated|karaoke", re.IGNORECASE)
+
+
+# Synology keeps ffmpeg outside PATH, under versioned names; newest first
+EXTRA_TOOL_GLOBS = {
+    "ffprobe": ["/volume*/@appstore/ffmpeg*/bin/ffprobe", "/usr/local/bin/ffprobe*"],
+    "ffmpeg": ["/volume*/@appstore/ffmpeg*/bin/ffmpeg", "/usr/local/bin/ffmpeg*"],
+    "mkvpropedit": ["/volume*/@appstore/*/bin/mkvpropedit", "/usr/local/bin/mkvpropedit*"],
+}
+
+
+def find_tool(name: str) -> Optional[str]:
+    """Path of a tool: PATH first, then env var HOUSEKEEPER_<NAME>, then the Synology locations."""
+    override = os.environ.get(f"HOUSEKEEPER_{name.upper()}")
+    if override:
+        return override if os.access(override, os.X_OK) else None
+    found = shutil.which(name)
+    if found:
+        return found
+    for pattern in EXTRA_TOOL_GLOBS.get(name, []):
+        # Versioned folders sort as text: ffmpeg8 after ffmpeg7, good enough
+        for cand in sorted(glob.glob(pattern), reverse=True):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK) and not cand.endswith(".xsd"):
+                return cand
+    return None
+
+
+DOCKER_IMAGE = "housekeeper-mkvtoolnix"
+DOCKER_NAME = "housekeeper-mkvtoolnix"
+
+
+class MkvDocker:
+    """mkvpropedit inside a throwaway container, for hosts without mkvtoolnix (Synology).
+    Started before the run, stopped after it. Directories are mounted at the same
+    path, so file paths mean the same inside and outside."""
+
+    def __init__(self, docker: str, dirs: List[str]):
+        self.docker = docker
+        self.dirs = sorted({os.path.realpath(d) for d in dirs if os.path.isdir(d)})
+
+    def _run(self, args: List[str], **kw):
+        return subprocess.run([self.docker] + args, capture_output=True, text=True, **kw)
+
+    def start(self) -> None:
+        self._run(["rm", "-f", DOCKER_NAME])  # leftover from a crashed run
+        if self._run(["image", "inspect", DOCKER_IMAGE]).returncode != 0:
+            try:
+                r = self._run(["build", "-t", DOCKER_IMAGE, "-"], timeout=180,
+                              input="FROM alpine:3.21\nRUN apk add --no-cache mkvtoolnix\n")
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(
+                    f"docker build timed out. Build or tag the image by hand: {DOCKER_IMAGE}")
+            if r.returncode != 0:
+                raise RuntimeError(f"docker build failed: {(r.stdout + r.stderr).strip()[-300:]}")
+        mounts = [x for d in self.dirs for x in ("-v", f"{d}:{d}")]
+        r = self._run(["run", "-d", "--rm", "--name", DOCKER_NAME] + mounts
+                      + [DOCKER_IMAGE, "sleep", "infinity"], timeout=120)
+        if r.returncode != 0:
+            raise RuntimeError(f"docker run failed: {r.stderr.strip()[-300:]}")
+
+    def stop(self) -> None:
+        self._run(["stop", "-t", "2", DOCKER_NAME], timeout=60)  # --rm removes it
+
+    def command(self) -> List[str]:
+        return [self.docker, "exec", DOCKER_NAME, "mkvpropedit"]
+
+
+def _lock() -> FileLock:
+    """One audio fix at a time, whoever started it."""
+    return FileLock(os.path.join(config.root_path, ".audio_fix.lock"), timeout=0)
+
+
+def start_in_background() -> None:
+    """Start `fix-audio` as its own detached process. Does nothing if one is running."""
+    log = Logger(__name__)
+    if not config.config.get("audio_fix_background", True):
+        return
+    if config.dry_run:
+        log.info("Dry run: would start the audio fix in the background")
+        return
+    probe = _lock()
+    try:
+        probe.acquire()
+    except Timeout:
+        log.info("Audio fix is already running, not starting another")
+        return
+    probe.release()
+    out_path = os.path.join(config.root_path, "audio-fix.log")
+    if os.path.exists(out_path) and os.path.getsize(out_path) > 5_000_000:
+        os.replace(out_path, out_path + ".1")
+    env = dict(os.environ, HOUSEKEEPER_BACKGROUND="1")
+    with open(out_path, "a") as out:
+        subprocess.Popen(
+            [sys.executable, os.path.join(config.root_path, "cli.py"), "fix-audio"],
+            cwd=config.root_path, env=env, stdin=subprocess.DEVNULL,
+            stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+    log.info(f"Audio fix started in the background, output in {out_path}")
 
 
 class AudioManager:
     """Manages audio tracks in video files, ensuring English is the default when available."""
-    
-    def __init__(self, dirs: List[str]):
-        """Initialize the AudioManager with directories to scan."""
+
+    def __init__(self, dirs: List[str], recheck: bool = False):
         self.dirs = dirs
+        self.recheck = recheck  # ignore the record of checked files
+        self.state = None
+        self.already = 0
         self.log = Logger(__name__)
-        self.threaded = Threaded(config.max_threads if hasattr(config, 'max_threads') else 3)
-        self.processed_files = []
+        self.threaded = Threaded(3)
+        self.fixed = []
+        self.seeding = []
+        self.seeding_ids = set()
         self.errors = []
-        
-    def scan_and_fix_audio_tracks(self) -> None:
+        self.mkv_docker = None
+
+    def scan_and_fix_audio_tracks(self) -> bool:
         """Scan all video files and fix audio tracks where needed."""
-        self.log.info(f"Starting audio track scan for {len(self.dirs)} directories...")
-        
-        # Collect all video files
-        video_files = []
+        if config.dry_run:
+            return self._scan_and_fix()
+        try:
+            with _lock():
+                return self._scan_and_fix()
+        except Timeout:
+            self.log.info("Another audio fix is already running, nothing started")
+            return False
+
+    def _scan_and_fix(self) -> bool:
+        needed = ["ffprobe"] if config.dry_run else ["ffprobe", "ffmpeg"]
+        self.tools = {t: find_tool(t) for t in needed}
+        if not config.dry_run:
+            self.tools["mkvpropedit"] = find_tool("mkvpropedit")
+            docker = shutil.which("docker") or "/usr/local/bin/docker"
+            if not self.tools["mkvpropedit"] and os.access(docker, os.X_OK):
+                self.mkv_docker = MkvDocker(docker, self.dirs)
+                self.tools["mkvpropedit"] = f"{DOCKER_NAME} container"
+        missing = [t for t, path in self.tools.items() if not path]
+        if missing:
+            self.log.error(f"Nothing done, tools not found: {', '.join(missing)}. "
+                           f"Set HOUSEKEEPER_<TOOL> to the full path, e.g. HOUSEKEEPER_MKVPROPEDIT")
+            return False
+        for t, path in self.tools.items():
+            self.log.info(f"Using {t}: {path}")
+
+        if self.mkv_docker:
+            try:
+                self.mkv_docker.start()
+            except Exception as e:
+                self.log.error(f"Nothing done, could not start the mkvtoolnix container: {e}")
+                return False
+        try:
+            return self._scan()
+        finally:
+            if self.mkv_docker:
+                self.mkv_docker.stop()
+
+    def _scan(self) -> bool:
+        self.state = AudioState(os.path.join(config.root_path, ".audio_state.sqlite"))
+        try:
+            return self._scan_files()
+        finally:
+            self.state.close()
+
+    def _scan_files(self) -> bool:
+        pruned = self.state.prune()
+        if pruned:
+            self.log.info(f"Forgot {pruned} files that no longer exist")
+        self.seeding_ids = self._load_seeding_ids()
+        files = []
         for media_dir in self.dirs:
             if not os.path.exists(media_dir):
                 self.log.warning(f"Directory does not exist: {media_dir}")
                 continue
-                
-            self.log.debug(f"Scanning directory: {media_dir}")
-            for file_path in Utils.walk_files(media_dir):
-                if self._should_process_file(file_path):
-                    video_files.append(file_path)
-        
-        self.log.info(f"Found {len(video_files)} video files to process")
-        
-        # Process files in parallel
-        for file_path in video_files:
-            self.threaded.run(self._process_video_file, file_path)
-        
+            files += [f for f in Utils.walk_files(media_dir) if self._should_process_file(f)]
+
+        self.log.info(f"Found {len(files)} video files to check")
+        for f in files:
+            self.threaded.run(self._process_video_file, f)
         self.threaded.wait()
-        
-        # Report results
         self._report_results()
-    
-    def _should_process_file(self, file_path: str) -> bool:
-        """Check if a file should be processed."""
-        if not Utils.is_video_file(file_path):
-            return False
-            
-        if not Utils.is_big_file(file_path):
-            return False
-            
-        # Skip system files and directories
-        if any(skip in file_path.lower() for skip in ['@eadir', 'plex', '.ds_store', 'thumbs.db']):
-            return False
-            
         return True
-    
-    def _process_video_file(self, file_path: str) -> None:
-        """Process a single video file to fix audio tracks."""
+
+    @staticmethod
+    def _load_seeding_ids() -> set:
+        """Identity of every file in the seeding folder. The link count alone is
+        not enough: network shares report 1 for every file."""
+        ids = set()
+
+        def stop(error):  # an incomplete list would be unsafe
+            raise error
+
+        if config.seeding_dir:
+            for root, _, names in os.walk(config.seeding_dir, onerror=stop):
+                for name in names:
+                    s = os.lstat(os.path.join(root, name))
+                    ids.add((s.st_dev, s.st_ino))
+        return ids
+
+    def _is_seeding(self, path: str) -> bool:
+        s = os.stat(path)
+        return s.st_nlink > 1 or (s.st_dev, s.st_ino) in self.seeding_ids
+
+    @staticmethod
+    def _should_process_file(path: str) -> bool:
+        return (
+            path.lower().endswith(MKV_EXT + MP4_EXT)
+            and Utils.is_video_file(path)
+            and Utils.is_big_file(path)
+        )
+
+    def _process_video_file(self, path: str) -> None:
         try:
-            self.log.debug(f"Processing: {file_path}")
-            
-            # Get audio track information
-            audio_tracks = self._get_audio_tracks(file_path)
-            if not audio_tracks:
-                self.log.debug(f"No audio tracks found: {file_path}")
+            st = os.stat(path)
+            if not self.recheck and self.state.is_done(path, st):
+                self.already += 1
                 return
-            
-            # Find current default track and English tracks
-            default_track = self._get_default_audio_track(audio_tracks)
-            english_tracks = self._get_english_audio_tracks(audio_tracks)
-            
-            if not english_tracks:
-                self.log.debug(f"No English audio tracks found: {file_path}")
+            tracks = self._get_audio_tracks(path)
+            target = self._find_target(tracks)
+            if target is None:
+                self._record(path, st, "ok")
                 return
-            
-            # Check if we need to change the default track
-            if default_track:
-                default_lang = default_track.get('tags', {}).get('language', '').lower()
-                if default_lang in ['eng', 'en', 'english']:
-                    self.log.debug(f"Default track is already English: {file_path}")
-                    return
-            
-            # Find the best English track to set as default
-            best_english_track = self._select_best_english_track(english_tracks)
-            if not best_english_track:
-                self.log.debug(f"No suitable English track found: {file_path}")
+            if self._is_seeding(path):
+                self.seeding.append(path)  # not recorded: tried again on a later run
+                self.log.info(f"Skipping (shared with the seeding folder): {path}")
                 return
-            
-            # Set the English track as default
-            if self._set_default_audio_track(file_path, best_english_track):
-                self.processed_files.append({
-                    'file': file_path,
-                    'old_default': default_track,
-                    'new_default': best_english_track
-                })
-                self.log.info(f"Fixed audio track for: {os.path.basename(file_path)}")
-            
+
+            what = f"audio track {target + 1} of {len(tracks)} as default: {path}"
+            if config.dry_run:
+                self.log.info(f"Dry run: Would set {what}")
+            else:
+                if path.lower().endswith(MKV_EXT):
+                    self._fix_mkv(path, len(tracks), target)
+                else:
+                    self._fix_mp4(path, len(tracks), target)
+                self.log.info(f"Set {what}")
+                self._record(path, os.stat(path), "fixed")
+            self.fixed.append(path)
         except Exception as e:
-            self.log.error(f"Error processing {file_path}: {str(e)}")
-            self.errors.append({'file': file_path, 'error': str(e)})
-    
-    def _get_audio_tracks(self, file_path: str) -> List[Dict]:
-        """Get audio track information using ffprobe."""
-        try:
-            cmd = [
-                'ffprobe', '-v', 'quiet', '-print_format', 'json',
-                '-show_streams', '-select_streams', 'a', file_path
-            ]
-            
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            
-            if result.returncode != 0:
-                self.log.warning(f"ffprobe failed for {file_path}: {result.stderr}")
-                return []
-            
-            data = json.loads(result.stdout)
-            return data.get('streams', [])
-            
-        except subprocess.TimeoutExpired:
-            self.log.warning(f"ffprobe timeout for {file_path}")
-            return []
-        except json.JSONDecodeError:
-            self.log.warning(f"Invalid JSON from ffprobe for {file_path}")
-            return []
-        except Exception as e:
-            self.log.warning(f"Error getting audio tracks for {file_path}: {str(e)}")
-            return []
-    
-    def _get_default_audio_track(self, audio_tracks: List[Dict]) -> Optional[Dict]:
-        """Find the current default audio track."""
-        for track in audio_tracks:
-            if track.get('disposition', {}).get('default', 0) == 1:
-                return track
-        
-        # If no explicit default, first track is usually default
-        return audio_tracks[0] if audio_tracks else None
-    
-    def _get_english_audio_tracks(self, audio_tracks: List[Dict]) -> List[Dict]:
-        """Find all English audio tracks."""
-        english_tracks = []
-        
-        for track in audio_tracks:
-            tags = track.get('tags', {})
-            language = tags.get('language', '').lower()
-            
-            # Check various language indicators
-            if language in ['eng', 'en', 'english']:
-                english_tracks.append(track)
-                continue
-            
-            # Check title for English indicators
-            title = tags.get('title', '').lower()
-            if any(indicator in title for indicator in ['english', 'eng']):
-                english_tracks.append(track)
-        
-        return english_tracks
-    
-    def _select_best_english_track(self, english_tracks: List[Dict]) -> Optional[Dict]:
-        """Select the best English track based on quality and preferences."""
-        if not english_tracks:
+            self.log.error(f"Error processing {path}: {e}")
+            self.errors.append(path)
+            try:
+                self._record(path, os.stat(path), "error")
+            except OSError:
+                pass
+
+    def _record(self, path: str, st: os.stat_result, result: str) -> None:
+        if not config.dry_run:
+            self.state.mark(path, st, result)
+
+    # ---------- choosing the track ----------
+
+    @staticmethod
+    def _get_audio_tracks(path: str) -> List[Dict]:
+        """Audio tracks in file order. Their place in this list is the track number."""
+        r = subprocess.run(
+            [find_tool("ffprobe"), "-v", "error", "-print_format", "json",
+             "-show_streams", "-select_streams", "a", path],
+            capture_output=True, text=True, timeout=60,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"ffprobe failed: {r.stderr.strip()[-300:]}")
+        return json.loads(r.stdout).get("streams", [])
+
+    @staticmethod
+    def _tag(track: Dict, name: str) -> str:
+        tags = {k.lower(): v for k, v in (track.get("tags") or {}).items()}
+        return str(tags.get(name) or "").strip()
+
+    def _is_english(self, track: Dict) -> bool:
+        language = self._tag(track, "language").lower()
+        if language and language != "und":
+            return language in ENGLISH_CODES or language.startswith("en-")
+        # No language set: fall back to the track title
+        return bool(ENGLISH_TITLE.search(self._tag(track, "title")))
+
+    def _is_extra(self, track: Dict) -> bool:
+        d = track.get("disposition") or {}
+        return bool(
+            d.get("comment") or d.get("visual_impaired")
+            or EXTRA_TITLE.search(self._tag(track, "title"))
+        )
+
+    @staticmethod
+    def _default_position(tracks: List[Dict]) -> int:
+        for i, t in enumerate(tracks):
+            if (t.get("disposition") or {}).get("default"):
+                return i
+        return 0  # players use the first track when none is flagged
+
+    def _find_target(self, tracks: List[Dict]) -> Optional[int]:
+        """Position (from 0) of the track to make default, None if nothing to do."""
+        if not tracks or self._is_english(tracks[self._default_position(tracks)]):
             return None
-        
-        # Sort by codec quality and channel count
-        def track_score(track):
-            score = 0
-            
-            # Prefer higher channel count
-            channels = track.get('channels', 0)
-            score += channels * 10
-            
-            # Prefer certain codecs
-            codec = track.get('codec_name', '').lower()
-            if codec in ['dts', 'truehd', 'dts-hd']:
-                score += 50
-            elif codec in ['ac3', 'eac3']:
-                score += 30
-            elif codec in ['aac']:
-                score += 20
-            
-            # Prefer higher bit rate
-            bit_rate = int(track.get('bit_rate', 0))
-            score += bit_rate // 1000  # Convert to kbps and add to score
-            
-            return score
-        
-        # Return the highest scoring track
-        return max(english_tracks, key=track_score)
-    
-    def _set_default_audio_track(self, file_path: str, target_track: Dict) -> bool:
-        """Set the specified track as default using mkvpropedit or ffmpeg."""
-        if config.dry_run:
-            self.log.info(f"Dry run: Would set track {target_track.get('index', 0)} as default in {file_path}")
-            return True
-        
-        # Try mkvpropedit first (for MKV files)
-        if file_path.lower().endswith('.mkv'):
-            return self._set_default_mkv_track(file_path, target_track)
-        else:
-            return self._set_default_ffmpeg_track(file_path, target_track)
-    
-    def _set_default_mkv_track(self, file_path: str, target_track: Dict) -> bool:
-        """Set default track using mkvpropedit for MKV files."""
+        english = [
+            i for i, t in enumerate(tracks)
+            if self._is_english(t) and not self._is_extra(t)
+        ]
+        return max(english, key=lambda i: self._score(tracks[i])) if english else None
+
+    @staticmethod
+    def _score(track: Dict) -> int:
+        """More channels first, then codec, then bit rate."""
+        codec = (track.get("codec_name") or "").lower()
+        codec_score = {"truehd": 3, "dts": 3, "flac": 3, "eac3": 2, "ac3": 2, "aac": 1}.get(codec, 0)
+        rate = str(track.get("bit_rate") or 0)
+        rate = min(int(rate) // 1000, 99999) if rate.isdigit() else 0
+        return (int(track.get("channels") or 0) * 10 + codec_score) * 100000 + rate
+
+    # ---------- changing the file ----------
+
+    def _verify(self, path: str, count: int, target: int) -> None:
+        tracks = self._get_audio_tracks(path)
+        flagged = [i for i, t in enumerate(tracks) if (t.get("disposition") or {}).get("default")]
+        if len(tracks) != count or flagged != [target]:
+            raise RuntimeError(f"check failed: {len(tracks)} tracks, default {flagged}, wanted {[target]}")
+
+    def _fix_mkv(self, path: str, count: int, target: int) -> None:
+        # One call for all flags, so the file never ends up without a default.
+        # a1 is the first AUDIO track, whatever other streams the file has.
+        cmd = (self.mkv_docker.command() if self.mkv_docker else [find_tool("mkvpropedit")]) + [path]
+        for i in range(count):
+            cmd += ["--edit", f"track:a{i + 1}", "--set", f"flag-default={int(i == target)}"]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if r.returncode not in (0, 1):  # 1 = done, with warnings
+            raise RuntimeError(f"mkvpropedit failed: {(r.stdout + r.stderr).strip()[-300:]}")
+        self._verify(path, count, target)
+
+    def _fix_mp4(self, path: str, count: int, target: int) -> None:
+        # Keep the extension: ffmpeg picks the output format from it
+        base, ext = os.path.splitext(path)
+        tmp = f"{base}.audiofix{ext}"
+        if os.path.exists(tmp):
+            raise RuntimeError(f"temporary file already exists: {tmp}")
+        cmd = [find_tool("ffmpeg"), "-nostdin", "-v", "error", "-i", path, "-map", "0", "-c", "copy"]
+        for i in range(count):
+            cmd += [f"-disposition:a:{i}", "default" if i == target else "0"]
+        before = os.stat(path)
         try:
-            track_index = target_track.get('index', 0)
-            
-            # mkvpropedit uses 1-based indexing for tracks
-            mkv_track_id = track_index + 1
-            
-            cmd = [
-                'mkvpropedit', file_path,
-                '--edit', f'track:a{mkv_track_id}',
-                '--set', 'flag-default=1'
-            ]
-            
-            # First, remove default flag from all audio tracks
-            audio_tracks = self._get_audio_tracks(file_path)
-            for i, track in enumerate(audio_tracks):
-                if track.get('disposition', {}).get('default', 0) == 1:
-                    unset_cmd = [
-                        'mkvpropedit', file_path,
-                        '--edit', f'track:a{i+1}',
-                        '--set', 'flag-default=0'
-                    ]
-                    subprocess.run(unset_cmd, capture_output=True, timeout=60)
-            
-            # Set the new default track
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            
-            if result.returncode == 0:
-                self.log.debug(f"Successfully set default audio track using mkvpropedit: {file_path}")
-                return True
-            else:
-                self.log.warning(f"mkvpropedit failed for {file_path}: {result.stderr}")
-                return False
-                
-        except subprocess.TimeoutExpired:
-            self.log.warning(f"mkvpropedit timeout for {file_path}")
-            return False
-        except Exception as e:
-            self.log.warning(f"Error using mkvpropedit for {file_path}: {str(e)}")
-            return False
-    
-    def _set_default_ffmpeg_track(self, file_path: str, target_track: Dict) -> bool:
-        """Set default track using ffmpeg (creates new file)."""
-        try:
-            # Create temporary output file
-            temp_file = file_path + '.tmp'
-            track_index = target_track.get('index', 0)
-            
-            # Build ffmpeg command to copy all streams and set default audio track
-            cmd = [
-                'ffmpeg', '-y', '-i', file_path,
-                '-map', '0',
-                '-c', 'copy',
-                f'-disposition:a:{track_index}', 'default',
-                temp_file
-            ]
-            
-            # Remove default flag from other audio tracks
-            audio_tracks = self._get_audio_tracks(file_path)
-            for i, track in enumerate(audio_tracks):
-                if i != track_index:
-                    cmd.extend([f'-disposition:a:{i}', '0'])
-            
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-            
-            if result.returncode == 0:
-                # Replace original file with temp file
-                os.replace(temp_file, file_path)
-                self.log.debug(f"Successfully set default audio track using ffmpeg: {file_path}")
-                return True
-            else:
-                self.log.warning(f"ffmpeg failed for {file_path}: {result.stderr}")
-                if os.path.exists(temp_file):
-                    os.remove(temp_file)
-                return False
-                
-        except subprocess.TimeoutExpired:
-            self.log.warning(f"ffmpeg timeout for {file_path}")
-            if os.path.exists(temp_file):
-                os.remove(temp_file)
-            return False
-        except Exception as e:
-            self.log.warning(f"Error using ffmpeg for {file_path}: {str(e)}")
-            if 'temp_file' in locals() and os.path.exists(temp_file):
-                os.remove(temp_file)
-            return False
-    
+            r = subprocess.run(cmd + [tmp], capture_output=True, text=True, timeout=7200)
+            if r.returncode != 0:
+                raise RuntimeError(f"ffmpeg failed: {r.stderr.strip()[-300:]}")
+            self._verify(tmp, count, target)
+            if os.path.getsize(tmp) < before.st_size * 0.95:
+                raise RuntimeError("the new file is much smaller, original kept")
+            now = os.stat(path)
+            if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+                raise RuntimeError("file changed while it was being copied, original kept")
+            shutil.copystat(path, tmp)
+            try:
+                os.chown(tmp, before.st_uid, before.st_gid)
+            except PermissionError:
+                pass  # not root: the file belongs to the current user
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        if config.fix_nas_permissions:
+            Utils.fix_permissions(path)
+
     def _report_results(self) -> None:
-        """Report the results of the audio track processing."""
-        self.log.info(f"Audio track processing completed:")
-        self.log.info(f"  - Files processed: {len(self.processed_files)}")
-        self.log.info(f"  - Errors: {len(self.errors)}")
-        
-        if self.processed_files:
-            self.log.info("Successfully processed files:")
-            for item in self.processed_files[:10]:  # Show first 10
-                self.log.info(f"  - {os.path.basename(item['file'])}")
-            if len(self.processed_files) > 10:
-                self.log.info(f"  ... and {len(self.processed_files) - 10} more")
-        
-        if self.errors:
-            self.log.warning("Files with errors:")
-            for item in self.errors[:5]:  # Show first 5 errors
-                self.log.warning(f"  - {os.path.basename(item['file'])}: {item['error']}")
-            if len(self.errors) > 5:
-                self.log.warning(f"  ... and {len(self.errors) - 5} more errors") 
+        self.log.info("Dry run: nothing changed." if config.dry_run else "Audio fix finished.")
+        self.log.info(f"{'To fix' if config.dry_run else 'Fixed'}: {len(self.fixed)}")
+        self.log.info(f"Skipped, still seeding: {len(self.seeding)}")
+        self.log.info(f"Skipped, already checked: {self.already}")
+        self.log.info(f"Errors: {len(self.errors)}")

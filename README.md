@@ -1,6 +1,6 @@
 # housekeeper
 
-Housekeeper is a Python tool that keeps a NAS media library tidy and in sync with the apps that manage it. It sorts and renames downloads, cleans junk, removes duplicates and low-quality copies, and keeps **Radarr** and **Sonarr** in step with what you have already watched in **Jellyfin**.
+Housekeeper is a Python tool that keeps a NAS media library tidy and in sync with the apps that manage it. It sorts and renames downloads, cleans junk, removes duplicates and low-quality copies, and keeps **Radarr** and **Sonarr** in step with what you have already watched in **Jellyfin** (or a compatible server).
 
 It is meant to run unattended on the NAS (for example from a scheduled wrapper script), but every command also works from a Mac against a mounted share.
 
@@ -12,7 +12,7 @@ It is meant to run unattended on the NAS (for example from a scheduled wrapper s
 | **Torrent client** | Asks the torrent client (qBittorrent-compatible API, e.g. Hydranos) which downloads are 100 % finished. Unfinished downloads are never touched. If the client cannot be reached, the seeding folder is skipped for that run. |
 | **Radarr** | Unmonitors every movie that has been played in Jellyfin so it is not searched or upgraded again. |
 | **Sonarr** | Unmonitors every episode that has been played in Jellyfin. |
-| **Jellyfin** | Reads played movies and episodes (the source of truth for "watched"), and rewrites paths inside `.nfo` files so Jellyfin finds artwork over SMB. |
+| **Jellyfin** (or a compatible server) | Reads played movies and episodes (the source of truth for "watched"). Movies you finished and then deleted lose their played flag, so finished titles from the server activity log are matched to Radarr by title as well. Optionally, Jellyfin only: rewrites paths inside `.nfo` files so artwork is found over SMB. |
 | **Metadata** | Identifies titles through TMDb, builds `Title (Year)` folder names and writes the info used for sorting. |
 | **Quality** | Ranks multiple copies of the same title or episode. The best is kept, the next two go to `extras/`, the rest are deleted. |
 | **Trailers** | Moves stray trailer files into a `trailers/` folder next to the media. |
@@ -29,9 +29,9 @@ It is meant to run unattended on the NAS (for example from a scheduled wrapper s
 | Command | What it does |
 |---|---|
 | `sort` | Classify and move files from the unsorted dirs into the library. |
-| `clean` | The full housekeeping pass: flatten dirs, delete junk, **unmonitor played media in Radarr and Sonarr**, move trailers, fix Jellyfin NFO paths. Between 07:00 and 10:59 it also merges case duplicates and deletes low-quality copies. |
+| `clean` | The full housekeeping pass: flatten dirs, delete junk, **unmonitor played media in Radarr and Sonarr**, move trailers, and (Jellyfin only, optional) fix NFO paths. Between 07:00 and 10:59 it also merges case duplicates and deletes low-quality copies. |
 | `repair-seeding` | List torrent files that are missing from the seeding folder but exist in the library. With `--apply`, finished files are hardlinked back and unfinished ones are moved back. Run it on the machine that holds the files, then recheck the torrents in the client. |
-| `fix-audio` | Make English the default audio track. |
+| `fix-audio` | Make English the default audio track in MKV, MP4, M4V and MOV files. Nothing is re-encoded. Files still shared with the seeding folder (hardlinks) are skipped, because an edit would break the torrent; they are fixed on a later run once the torrent is gone. Add one or more library folders or files to check only those: `fix-audio /path/to/series/Show`. Each file is checked once: size and modification time are kept in `.audio_state.sqlite` (git-ignored), and `--recheck` ignores it. Only one run at a time; `clean` starts it in the background (output in `audio-fix.log`) unless `audio_fix_background: false`. |
 
 `--dry-run` (before or after the command) logs what would change without moving, linking, unmonitoring or deleting. Only one instance runs at a time (lock file).
 
@@ -48,7 +48,7 @@ The torrent client should keep unfinished downloads out of the seeding folder, f
 
 ## How unmonitoring works
 
-1. Jellyfin is queried for items marked played, for all users or only those listed under `jellyfin.users`.
+1. Jellyfin (or a compatible server) is queried, 500 items per request, for items marked played, for all users or only those listed under `jellyfin.users`.
 2. **Movies** are matched to Radarr by TMDb id, then IMDb id, then title and year. Matches are unmonitored in one batch.
 3. **Episodes** are matched to Sonarr series by TVDB, IMDb or TMDb id, then title and year, and matched to episodes by season and number. Played episodes are unmonitored in batches.
 
@@ -88,7 +88,8 @@ nas:
   downloading_dir: ...   # unfinished torrents, never read
   unsorted_media_dirs: [...]
   deleted_media_dir: ...
-  jellyfin_nfo_fix: {text_replacements: [{replace_text: ..., replace_with_text: ...}]}
+  # optional, Jellyfin only:
+  # jellyfin_nfo_fix: {text_replacements: [{replace_text: ..., replace_with_text: ...}]}
 ```
 
 See `example.config.yaml` for every option.

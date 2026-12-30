@@ -163,3 +163,8 @@ config.yaml
 /run.sh
 test.py
 .auth.pkl
+
+# Audio fix state, lock and log
+.audio_state.sqlite*
+.audio_fix.lock
+audio-fix.log*
